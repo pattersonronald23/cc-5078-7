@@ -161,26 +161,48 @@ def _layout_spec(name: str, domain: Domain) -> list[tuple[int, tuple, tuple, str
     raise HierarchyError(f"未知布局 {name}")
 
 
+def build_blocks(specs: list[tuple[int, tuple, tuple, str]],
+                 field: AnalyticField, domain: Domain,
+                 semantics: Semantics = Semantics.CELL_AVERAGE, *,
+                 ghost: int = 1, policy: str = "fine_cover",
+                 strict: bool = False
+                 ) -> tuple[Hierarchy, list[Finding]]:
+    """按显式块计划（level, lower, ncells, label）构造层级并诊断。
+
+    样例配置、视窗和测试共用这一入口，保证“配置里的块”与“实际载入的块”
+    是同一份数据，不会出现加载接口另起一套解析的分叉。
+
+    块按 (level, lower, ncells, label) 规范化排序后再分配 block_id，使同一组
+    块无论以何种文件顺序载入都得到相同的 id 与仲裁结果；这是“两种顺序载入
+    结果一致”的前提。
+    """
+    if field.ndim != domain.ndim:
+        raise HierarchyError("field 与 domain 维度不一致")
+    ordered = sorted(specs, key=lambda s: (
+        int(s[0]), tuple(int(v) for v in s[1]), tuple(int(v) for v in s[2]),
+        str(s[3])))
+    blocks = [_make_block(i, field, domain, lvl, lo, nc, semantics,
+                          ghost, label)
+              for i, (lvl, lo, nc, label) in enumerate(ordered)]
+    findings = diagnose(domain, semantics, blocks)
+    if strict and any(f.severity == Severity.ERROR for f in findings):
+        msgs = "; ".join(f.format() for f in findings)
+        raise HierarchyError(f"块计划未通过严格校验: {msgs}")
+    hierarchy = Hierarchy(domain, semantics, blocks, policy=policy,
+                          strict=strict)
+    return hierarchy, findings
+
+
 def build_layout(name: str, field: AnalyticField, domain: Domain,
                  semantics: Semantics = Semantics.CELL_AVERAGE, *,
                  ghost: int = 1, policy: str = "fine_cover",
                  strict: bool = False
                  ) -> tuple[Hierarchy, list[Finding]]:
-    """构造层级并返回 (hierarchy, diagnostics)。
+    """构造内置布局并返回 (hierarchy, diagnostics)。
 
     strict=False 时故障布局（重叠/空洞）也能构造，诊断结果交给视窗呈现，
     形成“内核驱动控件、失败反馈回视窗”的闭环。
     """
-    if field.ndim != domain.ndim:
-        raise HierarchyError("field 与 domain 维度不一致")
     specs = _layout_spec(name, domain)
-    blocks = [_make_block(i, field, domain, lvl, lo, nc, semantics,
-                          ghost, label)
-              for i, (lvl, lo, nc, label) in enumerate(specs)]
-    findings = diagnose(domain, semantics, blocks)
-    if strict and any(f.severity == Severity.ERROR for f in findings):
-        msgs = "; ".join(f.format() for f in findings)
-        raise HierarchyError(f"布局 {name} 未通过严格校验: {msgs}")
-    hierarchy = Hierarchy(domain, semantics, blocks, policy=policy,
-                          strict=strict)
-    return hierarchy, findings
+    return build_blocks(specs, field, domain, semantics, ghost=ghost,
+                        policy=policy, strict=strict)

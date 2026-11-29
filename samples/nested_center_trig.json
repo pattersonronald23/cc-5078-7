@@ -1,0 +1,16 @@
+{
+  "name": "nested_center_trig",
+  "domain": {
+    "ndim": 2,
+    "origin": [0.0, 0.0],
+    "extent": [1.0, 1.0],
+    "base_ncells": [8, 8],
+    "refinement": 2
+  },
+  "field": {"type": "trig", "kwargs": {}},
+  "semantics": "cell_average",
+  "policy": "fine_cover",
+  "layout": "nested_center",
+  "ghost": 1,
+  "resolution": 320
+}

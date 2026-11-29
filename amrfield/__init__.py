@@ -13,10 +13,13 @@
 
 from .geometry import Domain, block_bounds, level_spacing, parent_cell, child_cells
 from .fields import TrigField, GaussianField, QuadraticField, Semantics
-from .hierarchy import Block, Hierarchy, HierarchyError, Provenance
-from .diagnostics import Finding, Severity
-from .builder import build_layout, LAYOUTS
+from .hierarchy import Block, Hierarchy, HierarchyError, Provenance, LeafCell
+from .diagnostics import (Finding, Severity, coverage_summary,
+                          overlap_convention, seam_quantities)
+from .builder import build_layout, build_blocks, LAYOUTS
 from .render import render_slice, RenderResult
+from .config import (ConfigError, HierarchyConfig, BlockSpec, load_config,
+                     load_sample, sample_paths, build_from_config)
 
 __all__ = [
     "Domain",
@@ -32,10 +35,22 @@ __all__ = [
     "Hierarchy",
     "HierarchyError",
     "Provenance",
+    "LeafCell",
     "Finding",
     "Severity",
+    "coverage_summary",
+    "overlap_convention",
+    "seam_quantities",
     "build_layout",
+    "build_blocks",
     "LAYOUTS",
     "render_slice",
     "RenderResult",
+    "ConfigError",
+    "HierarchyConfig",
+    "BlockSpec",
+    "load_config",
+    "load_sample",
+    "sample_paths",
+    "build_from_config",
 ]

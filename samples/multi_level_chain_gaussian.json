@@ -1,0 +1,16 @@
+{
+  "name": "multi_level_chain_gaussian",
+  "domain": {
+    "ndim": 2,
+    "origin": [0.0, 0.0],
+    "extent": [1.0, 1.0],
+    "base_ncells": [8, 8],
+    "refinement": 2
+  },
+  "field": {"type": "gaussian", "kwargs": {"center": 0.5, "sigma": 0.18}},
+  "semantics": "cell_average",
+  "policy": "conservative",
+  "layout": "multi_level_chain",
+  "ghost": 1,
+  "resolution": 320
+}

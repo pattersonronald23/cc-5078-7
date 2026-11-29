@@ -395,3 +395,282 @@ class TestSemanticsDiscipline:
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+# ------------------------------------------------- 配置加载与样例一致性
+class TestConfigLoading:
+    def test_samples_load_and_build(self):
+        from amrfield.config import build_from_config, load_sample, sample_paths
+        for name in sample_paths():
+            cfg = load_sample(name)
+            h, findings = build_from_config(cfg)
+            assert h is not None
+            assert isinstance(findings, list)
+
+    def test_config_rejects_unknown_layout(self):
+        from amrfield.config import ConfigError, parse_config
+        raw = {
+            "domain": {"ndim": 2, "origin": [0, 0], "extent": [1, 1],
+                       "base_ncells": [8, 8]},
+            "field": "trig", "semantics": "cell_average",
+            "layout": "does_not_exist",
+        }
+        with pytest.raises(ConfigError):
+            parse_config(raw)
+
+    def test_config_rejects_semantics_policy_conflict(self):
+        from amrfield.config import ConfigError, parse_config
+        raw = {
+            "domain": {"ndim": 2, "origin": [0, 0], "extent": [1, 1],
+                       "base_ncells": [8, 8]},
+            "field": "trig", "semantics": "node",
+            "policy": "conservative", "layout": "nested_center",
+        }
+        with pytest.raises(ConfigError):
+            parse_config(raw)
+
+    def test_config_layout_and_blocks_mutually_exclusive(self):
+        from amrfield.config import ConfigError, parse_config
+        raw = {
+            "domain": {"ndim": 2, "origin": [0, 0], "extent": [1, 1],
+                       "base_ncells": [8, 8]},
+            "field": "trig", "semantics": "cell_average",
+            "layout": "nested_center",
+            "blocks": [{"level": 0, "lower": [0, 0], "ncells": [8, 8]}],
+        }
+        with pytest.raises(ConfigError):
+            parse_config(raw)
+
+    def test_sample_configs_match_builder_defaults(self):
+        # 样例里写的布局/语义/策略应能构造出与直接 build_layout 相同的块计划
+        from amrfield.config import load_sample, build_from_config
+        cfg = load_sample("nested_center_trig")
+        h_cfg, _ = build_from_config(cfg)
+        h_ref, _ = build_layout("nested_center", TrigField(2),
+                                cfg.domain, Semantics.CELL_AVERAGE)
+        assert sorted(h_cfg.levels) == sorted(h_ref.levels)
+        assert len(h_cfg.blocks) == len(h_ref.blocks)
+
+
+# ------------------------------------------------- 体积权重与保守积分
+class TestVolumeWeightedIntegral:
+    @pytest.mark.parametrize("layout", ["nested_center", "nested_corner",
+                                        "multi_level_chain", "annulus",
+                                        "two_islands"])
+    def test_atom_integral_matches_leaf(self, layout):
+        dom = Domain.square(base=8)
+        h, _ = build_layout(layout, QuadraticField(2), dom,
+                            Semantics.CELL_AVERAGE, ghost=0)
+        atom = sum(lc.integral for lc in h.leaf_partition())
+        assert atom == pytest.approx(h.integrate()["leaf"], abs=1e-10)
+
+    def test_atom_partition_disjoint_and_volume_complete(self):
+        dom = Domain.square(base=8)
+        h, _ = build_layout("multi_level_chain", TrigField(2), dom,
+                            Semantics.CELL_AVERAGE, ghost=0)
+        atoms = h.leaf_partition()
+        cells = [a.top_cell for a in atoms]
+        assert len(cells) == len(set(cells))         # 原子单元互不重叠
+        vol = sum(a.volume for a in atoms)
+        assert vol == pytest.approx(1.0, abs=1e-12)  # 铺满全域
+
+    def test_conservative_blend_matches_leaf_multilevel(self):
+        # 多级细化下保守混合不得重复累加，重构积分等于叶子基准
+        dom = Domain.square(base=8)
+        h, _ = build_layout("multi_level_chain", QuadraticField(2), dom,
+                            Semantics.CELL_AVERAGE, policy="conservative",
+                            ghost=0)
+        m = h.integrate()
+        assert m["blend"] == pytest.approx(m["leaf"], abs=1e-9)
+
+    def test_conservative_blend_value_not_duplicated(self):
+        # L0⊃L1⊃L2 的点值不得超过单块均值的有界组合（不允许 4x 叠加）
+        dom = Domain.square(base=8)
+        h, _ = build_layout("multi_level_chain", QuadraticField(2), dom,
+                            Semantics.CELL_AVERAGE, policy="conservative",
+                            ghost=0)
+        p = np.asarray([0.03, 0.03])
+        v = h.evaluate(p[None, :])[0]
+        vals = [b.data[tuple(h._cell_local_index(b, p))]
+                for b in h.blocks.values() if b.contains_point(dom, p)]
+        assert float(np.min(vals)) - 1e-12 <= v <= float(np.max(vals)) + 1e-12
+
+
+# ------------------------------------------------- 分类与约定检查
+class TestOutputClassification:
+    def test_placeholder_and_true_samples_separated(self):
+        dom = Domain.square(base=8)
+        h, _ = build_layout("nested_center", TrigField(2), dom,
+                            Semantics.CELL_AVERAGE, ghost=0)
+        cls = h.output_classification()
+        # 存在细化时既有真采样也有父块占位，且二者分列不混算
+        assert cls["true_samples"] > 0
+        assert cls["parent_placeholders"] > 0
+        assert cls["ghost_cells"] == 0
+
+    def test_uniform_layout_has_no_placeholders(self):
+        dom = Domain.square(base=8)
+        h, _ = build_layout("uniform_coarse", TrigField(2), dom,
+                            Semantics.CELL_AVERAGE, ghost=0)
+        cls = h.output_classification()
+        assert cls["parent_placeholders"] == 0
+        assert cls["true_samples"] == 64
+
+    def test_overlap_convention_flags_hole_layout(self):
+        from amrfield.diagnostics import overlap_convention
+        dom = Domain.square(base=8)
+        h, _ = build_layout("hole", TrigField(2), dom,
+                            Semantics.CELL_AVERAGE, ghost=0)
+        conv = overlap_convention(dom, list(h.blocks.values()))
+        assert conv["convention_ok"] is False      # 悬空细块无父块
+        assert conv["unsupported_fine_blocks"]
+
+    def test_overlap_convention_ok_for_nested(self):
+        from amrfield.diagnostics import overlap_convention
+        dom = Domain.square(base=8)
+        h, _ = build_layout("multi_level_chain", TrigField(2), dom,
+                            Semantics.CELL_AVERAGE, ghost=0)
+        conv = overlap_convention(dom, list(h.blocks.values()))
+        assert conv["convention_ok"] and conv["nested_fine_blocks"] == 2
+        assert 0.0 < conv["overlap_volume_fraction"] <= 1.0
+
+
+# ------------------------------------------------- 诊断扩展
+class TestExtendedDiagnostics:
+    def test_seam_quantities_match_hierarchy_seam_error(self):
+        from amrfield.diagnostics import seam_quantities
+        dom = Domain.square(base=8)
+        for semantics in (Semantics.CELL_AVERAGE, Semantics.NODE):
+            h, _ = build_layout("multi_level_chain", TrigField(2), dom,
+                                semantics)
+            q = seam_quantities(dom, list(h.blocks.values()), semantics)
+            e = h.seam_error()
+            assert q["seam_pairs"] == e["seam_pairs"]
+            assert q["seam_rms"] == pytest.approx(e["seam_rms"], abs=1e-15)
+
+    def test_fine_hole_diagnosed_for_hole_layout(self):
+        # hole 布局的缺口是被更细覆盖包围的细化区缺口，应报 FINE_HOLE
+        dom = Domain.square(base=8)
+        _, findings = build_layout("hole", TrigField(2), dom,
+                                   Semantics.CELL_AVERAGE)
+        codes = {f.code for f in findings}
+        assert "FINE_HOLE" in codes
+
+    def test_ghost_conflict_not_reported_for_consistent_ghosts(self):
+        # 两个并排 0 级块各带 2 层幽灵，幽灵值与邻块真采样一致 → 合法接口缓存
+        from amrfield.diagnostics import diagnose
+        from amrfield.fields import GaussianField
+        from amrfield.builder import _make_block
+        dom = Domain.square(base=8)
+        field = GaussianField(2, sigma=0.3)
+        b0 = _make_block(0, field, dom, 0, (0, 0), (4, 8),
+                         Semantics.CELL_AVERAGE, 2)
+        b1 = _make_block(1, field, dom, 0, (4, 0), (4, 8),
+                         Semantics.CELL_AVERAGE, 2)
+        findings = diagnose(dom, Semantics.CELL_AVERAGE, [b0, b1],
+                            check_level_jump=False)
+        assert not any(f.code == "GHOST_CONFLICT" for f in findings)
+
+    def test_ghost_conflict_reported_when_ghost_value_disagrees(self):
+        # 人为把父块幽灵值改成与邻块真采样矛盾的值 → 必须报告冲突
+        from amrfield.diagnostics import _find_ghost_conflicts
+        from amrfield.hierarchy import Block
+        dom = Domain.square(base=8)
+        coarse = Block(0, 0, (0, 0), (4, 4),
+                       np.zeros((4, 4)), Semantics.CELL_AVERAGE,
+                       ghost_cells=1, ghost_data=np.full((6, 6), 99.0))
+        neighbour = Block(1, 0, (4, 0), (4, 4),
+                          np.ones((4, 4)), Semantics.CELL_AVERAGE)
+        findings = _find_ghost_conflicts(dom, Semantics.CELL_AVERAGE,
+                                        [coarse, neighbour])
+        assert any(f.code == "GHOST_CONFLICT" for f in findings)
+
+    def test_ghost_conflict_detected_on_either_side(self):
+        # 幽灵带在接口任一侧都应被检测：块在右、幽灵向左侵入邻块内部。
+        from amrfield.diagnostics import _find_ghost_conflicts
+        from amrfield.hierarchy import Block
+        dom = Domain.square(base=8)
+        right = Block(1, 0, (4, 0), (4, 4),
+                      np.zeros((4, 4)), Semantics.CELL_AVERAGE,
+                      ghost_cells=1, ghost_data=np.full((6, 6), 99.0))
+        left = Block(0, 0, (0, 0), (4, 4),
+                     np.ones((4, 4)), Semantics.CELL_AVERAGE)
+        findings = _find_ghost_conflicts(dom, Semantics.CELL_AVERAGE,
+                                        [left, right])
+        assert any(f.code == "GHOST_CONFLICT" for f in findings)
+
+    def test_ghost_conflict_ignores_cross_level_value_difference(self):
+        # 不同级别单元盒子不同，单元平均本就不同；跨级幽灵/真采样数值差异
+        # 不应被误报为幽灵冲突（否则干净嵌套布局会误报）。
+        from amrfield.diagnostics import _find_ghost_conflicts
+        from amrfield.hierarchy import Block
+        dom = Domain.square(base=8)
+        parent = Block(0, 0, (0, 0), (4, 4),
+                       np.zeros((4, 4)), Semantics.CELL_AVERAGE,
+                       ghost_cells=1, ghost_data=np.full((6, 6), 5.0))
+        fine = Block(1, 1, (2, 2), (2, 2),
+                     np.ones((2, 2)), Semantics.CELL_AVERAGE)
+        findings = _find_ghost_conflicts(dom, Semantics.CELL_AVERAGE,
+                                        [parent, fine])
+        assert not any(f.code == "GHOST_CONFLICT" for f in findings)
+
+
+# ------------------------------------------------- 载入顺序无关
+class TestLoadOrderIndependence:
+    def test_two_orders_give_same_atoms_and_values(self):
+        from amrfield.config import (build_from_config, load_sample,
+                                     HierarchyConfig)
+        base = load_sample("overlap_blocks_a_first")
+        rev = HierarchyConfig(
+            name=base.name, domain=base.domain, field_name=base.field_name,
+            semantics=base.semantics, policy=base.policy, ghost=base.ghost,
+            resolution=base.resolution,
+            blocks=tuple(reversed(base.blocks)),
+            field_kwargs=base.field_kwargs)
+        h1, _ = build_from_config(base)
+        h2, _ = build_from_config(rev)
+        pts = np.asarray([[0.1, 0.1], [0.35, 0.35], [0.5, 0.5], [0.8, 0.8]])
+        np.testing.assert_allclose(h1.evaluate(pts), h2.evaluate(pts),
+                                   atol=1e-14)
+        a1 = sorted((lc.top_cell, lc.block_id) for lc in h1.leaf_partition())
+        a2 = sorted((lc.top_cell, lc.block_id) for lc in h2.leaf_partition())
+        assert a1 == a2
+        assert h1.output_classification() == h2.output_classification()
+
+    def test_overlap_integral_is_order_independent(self):
+        from amrfield.config import (build_from_config, load_sample,
+                                     HierarchyConfig)
+        base = load_sample("overlap_blocks_b_first")
+        rev = HierarchyConfig(
+            name=base.name, domain=base.domain, field_name=base.field_name,
+            semantics=base.semantics, policy=base.policy, ghost=base.ghost,
+            resolution=base.resolution,
+            blocks=tuple(reversed(base.blocks)),
+            field_kwargs=base.field_kwargs)
+        h1, _ = build_from_config(base)
+        h2, _ = build_from_config(rev)
+        assert h1.integrate()["leaf"] == pytest.approx(
+            h2.integrate()["leaf"], abs=1e-14)
+        atom1 = sum(lc.integral for lc in h1.leaf_partition())
+        atom2 = sum(lc.integral for lc in h2.leaf_partition())
+        assert atom1 == pytest.approx(atom2, abs=1e-14)
+
+
+# ------------------------------------------------- 有效覆盖率
+class TestEffectiveCoverage:
+    def test_full_layout_coverage_is_one(self):
+        dom = Domain.square(base=8)
+        h, _ = build_layout("nested_center", TrigField(2), dom,
+                            Semantics.CELL_AVERAGE, ghost=0)
+        eff = h.effective_coverage()
+        assert eff["volume_fraction"] == pytest.approx(1.0)
+        assert eff["point_fraction"] == pytest.approx(1.0)
+
+    def test_hole_layout_reduces_coverage(self):
+        dom = Domain.square(base=8)
+        h, _ = build_layout("hole", TrigField(2), dom,
+                            Semantics.CELL_AVERAGE, ghost=0)
+        eff = h.effective_coverage()
+        assert eff["volume_fraction"] < 1.0
+        assert eff["hole_volume_fraction"] > 0.0
+        assert eff["point_fraction"] < 1.0

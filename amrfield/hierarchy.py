@@ -30,6 +30,25 @@ class HierarchyError(ValueError):
 
 
 @dataclass(frozen=True)
+class LeafCell:
+    """体积权重叶子划分中的一项。
+
+    top 级网格被切成互不重叠的原子单元；每个原子单元由覆盖它的最细块
+    （同级并列时按最小 block_id 确定性仲裁）贡献。粗块中被细化覆盖的单元
+    不在这里产生独立项，因此不会重复计入积分。
+    """
+
+    level: int
+    block_id: int
+    block_lower: tuple[int, ...]
+    global_cell: tuple[int, ...]     # 贡献块自身网格上的全局单元索引
+    top_cell: tuple[int, ...]        # 原子单元在 top 级网格上的索引
+    volume: float
+    value: float
+    integral: float
+
+
+@dataclass(frozen=True)
 class Provenance:
     """一次取样的来源信息：点实际落在哪一块、走了哪条插值路径。"""
 
@@ -229,6 +248,67 @@ class Hierarchy:
                 "ghost_dof_excluded": int(ghost),
                 "dense_top_level_dof": int(dense)}
 
+    def effective_coverage(self) -> dict[str, float]:
+        """有效覆盖率：拓扑体积（叶子划分体积）与探测点命中率。
+
+        - volume_fraction : leaf_partition 覆盖的体积 / 域体积
+                            （被最细块实际采样、且不重复的物理体积占比）
+        - point_fraction  : 均匀探测点中能取到有效值的比例（端到端）
+        - hole_volume     : 无任何块覆盖的体积（等价于 1−volume_fraction）
+        """
+        top = max(self.levels)
+        n_top = self.domain.level_ncells(top)
+        h_top = float(np.prod(self.domain.level_spacing(top)))
+        covered = len(self.leaf_partition())
+        total = int(np.prod(n_top))
+        vol_frac = covered / total if total else 0.0
+        rng = np.random.default_rng(1234)
+        o = np.asarray(self.domain.origin)
+        e = np.asarray(self.domain.extent)
+        pts = o + rng.random((4096, self.domain.ndim)) * e
+        probe = np.isfinite(self.evaluate(pts)).mean()
+        return {"top_level": int(top),
+                "volume_fraction": float(vol_frac),
+                "point_fraction": float(probe),
+                "covered_atoms": int(covered),
+                "total_atoms": int(total),
+                "hole_volume_fraction": float(1.0 - vol_frac)}
+
+    def output_classification(self) -> dict[str, int]:
+        """把每个块内部单元分类为：真采样 / 父块占位 / 幽灵。
+
+        - true_samples       : 未被更细块覆盖的单元，真实贡献有效值
+        - parent_placeholders: 被更细块覆盖的粗单元，仅占位、不得作为独立采样
+        - ghost_cells        : 块内幽灵单元数（不进入有效样本）
+        该分类让检查器能把“显示用的父块占位”与“真采样”分开核对，
+        避免用占位冒充细层采样。
+        """
+        counts = {"true_samples": 0, "parent_placeholders": 0,
+                  "ghost_cells": 0}
+        for b in self.blocks.values():
+            n = np.asarray(b.ncells)
+            for li in np.ndindex(*n):
+                g = np.asarray(b.lower) + np.asarray(li)
+                covered = False
+                for finer in self.blocks.values():
+                    if finer.level <= b.level:
+                        continue
+                    s = self.domain.refinement ** (finer.level - b.level)
+                    f_lo = np.floor_divide(np.asarray(finer.lower), s)
+                    f_hi = np.floor_divide(
+                        np.asarray(finer.lower) + np.asarray(finer.ncells)
+                        + s - 1, s)
+                    if np.all(g >= f_lo) and np.all(g < f_hi):
+                        covered = True
+                        break
+                if covered:
+                    counts["parent_placeholders"] += 1
+                else:
+                    counts["true_samples"] += 1
+            if b.ghost_data is not None:
+                counts["ghost_cells"] += int(b.ghost_data.size - b.data.size)
+        return counts
+
     # ------------------------------------------------------------- 空间定位
     def candidates(self, point: np.ndarray) -> list[Block]:
         """返回覆盖该点的全部块（任意级别），不做顺序依赖的选择。"""
@@ -244,11 +324,14 @@ class Hierarchy:
         return out
 
     def finest_block(self, point: np.ndarray) -> Optional[Block]:
-        """细层覆盖优先：返回覆盖该点的最高级别块。"""
+        """细层覆盖优先：返回覆盖该点的最高级别块。
+
+        同级并列时取最小 block_id，保证结果与输入块顺序无关。
+        """
         cands = self.candidates(point)
         if not cands:
             return None
-        return max(cands, key=lambda b: b.level)
+        return max(cands, key=lambda b: (b.level, -b.block_id))
 
     # ------------------------------------------------------------- 节点语义
     def _node_interpolate(self, b: Block, point: np.ndarray
@@ -300,6 +383,14 @@ class Hierarchy:
         return vals, provs
 
     # ---------------------------------------------------------- 单元均值语义
+    def _cell_index(self, b: Block, point: np.ndarray) -> tuple[int, ...]:
+        """点所在 b 的全局单元索引（b 自身网格坐标）。"""
+        h = self.domain.level_spacing(b.level)
+        lo, _ = b.physical_bounds(self.domain)
+        g = np.floor((point - lo) / h).astype(np.int64)
+        g = np.minimum(g, np.asarray(b.ncells) - 1)
+        return tuple(int(v) for v in np.asarray(b.lower) + g)
+
     def _cell_local_index(self, b: Block, point: np.ndarray) -> tuple[int, ...]:
         h = self.domain.level_spacing(b.level)
         lo, _ = b.physical_bounds(self.domain)
@@ -342,10 +433,10 @@ class Hierarchy:
                                 ) -> tuple[np.ndarray, list[Provenance]]:
         """面积守恒的跨层重构。
 
-        在包含 point 的最粗覆盖块单元 C0 上工作：
-        v = v_coarse * (1 - 细化面积分数) + sum_leaf v_leaf * 叶子面积分数。
-        细叶子拿满面积分数，粗层只补未被细化的分数，二者不重复累加，
-        全域积分因此严格等于叶子单元积分。
+        在包含 point 的最粗覆盖单元 C0 上，按 top 级原子划分确定每个原子
+        单元的贡献块（最细优先、同级最小 block_id）：细原子取满自身分数，
+        C0 只补未被细化覆盖的分数。由于每个原子单元只计一次，多级细化
+        （L0⊃L1⊃L2）不会重复累加，逐单元积分与叶子基准一致。
         """
         vals = np.full(len(points), np.nan)
         provs: list[Provenance] = []
@@ -379,69 +470,49 @@ class Hierarchy:
     def _blend_at_point(self, point: np.ndarray, cands: list[Block]
                         ) -> tuple[float, Block, tuple[int, ...],
                                    list[tuple[int, int]], bool]:
-        coarsest = min(cands, key=lambda b: b.level)
-        h0 = self.domain.level_spacing(coarsest.level)
-        g0 = np.asarray(coarsest.lower) + np.asarray(
-            self._cell_local_index(coarsest, point))
-        c0_lo = self.domain.cell_lower(coarsest.level, g0)
-        c0_hi = c0_lo + h0
+        """在包含 point 的最粗覆盖单元 C0 上做面积守恒混合。
 
-        # 用最细级别子网格上的布尔掩膜在“单个粗单元 C0”尺度内精确测量覆盖，
-        # 仅分配 r**ndim 大小的局部掩膜，不做全域稠密化。
-        finer = [b for b in cands if b.level > coarsest.level]
-        leaf_terms: list[tuple[float, float, tuple[int, int]]] = []
-        covered_frac = 0.0
-        if finer:
-            top = max(b.level for b in finer)
-            r = self.domain.refinement ** (top - coarsest.level)
-            sub_shape = tuple(r for _ in range(self.domain.ndim))
-            cover = np.zeros(sub_shape, dtype=bool)
-            h_top = self.domain.level_spacing(top)
-            origin = np.asarray(self.domain.origin)
-            c0_global_top_lo = g0 * r          # C0 在 top 级网格上的下界
-            for b in finer:
-                b_lo, b_hi = b.physical_bounds(self.domain)
-                inter_lo = np.maximum(b_lo, c0_lo)
-                inter_hi = np.minimum(b_hi, c0_hi)
-                # 交集在 top 级全局网格上的索引
-                gl_lo = np.round((inter_lo - origin) / h_top).astype(np.int64)
-                gl_hi = np.round((inter_hi - origin) / h_top).astype(np.int64)
-                # 转为 C0 子网格局部索引
-                sl_lo = np.maximum(gl_lo - c0_global_top_lo, 0)
-                sl_hi = np.minimum(gl_hi - c0_global_top_lo,
-                                   np.asarray(sub_shape))
-                if np.any(sl_hi <= sl_lo):
-                    continue
-                slices = tuple(slice(int(a), int(z))
-                               for a, z in zip(sl_lo, sl_hi))
-                cover[slices] = True
-                # b 可能比 top 粗：把 top 级子单元索引换算到 b 自身网格
-                scale_b = self.domain.refinement ** (top - b.level)
-                local_grid = np.argwhere(np.ones(sl_hi - sl_lo, dtype=bool))
-                for sub in local_grid:
-                    global_top = c0_global_top_lo + sl_lo + np.asarray(sub)
-                    global_b = global_top // scale_b
-                    local_b = tuple(int(v) for v in global_b - np.asarray(b.lower))
-                    if np.all(np.asarray(local_b) >= 0) and np.all(
-                            np.asarray(local_b) < np.asarray(b.ncells)):
-                        # b 级一个单元对应 scale_b**ndim 个 top 子单元
-                        frac = (scale_b ** self.domain.ndim
-                                / r ** self.domain.ndim)
-                        leaf_terms.append((
-                            float(b.data[local_b]), float(frac),
-                            (b.level, b.block_id)))
-            covered_frac = float(np.sum(cover)) / cover.size
-
+        v = v_coarse·(1−f) + Σ_atoms v_atom·frac_atom，其中原子单元来自
+        leaf_partition 的确定性仲裁（最细优先、同级最小 block_id）。
+        每个原子单元只计一次，故多级细化（L0⊃L1⊃L2）不会把 L2 重复累加。
+        """
+        coarsest = min(cands, key=lambda b: (b.level, b.block_id))
         li0 = self._cell_local_index(coarsest, point)
-        acc = float(coarsest.data[li0]) * (1.0 - covered_frac)
-        contrib = ([] if covered_frac >= 1.0
-                   else [(coarsest.level, coarsest.block_id)])
-        for v, frac, tag in leaf_terms:
+        g0 = tuple(int(g) for g in
+                   np.asarray(coarsest.lower) + np.asarray(li0))
+        top = max(self.levels)
+        r0 = self.domain.refinement ** (top - coarsest.level)
+        n0_top = r0  # C0 在 top 网格上的边长（原子单元数/轴）
+
+        top_lo0 = tuple(int(g) * r0 for g in g0)
+        sub_shape = tuple(n0_top for _ in range(self.domain.ndim))
+        atom_frac = 1.0 / float(np.prod(sub_shape))
+        atom_terms: list[tuple[float, float, tuple[int, int]]] = []
+        for sub in np.ndindex(*sub_shape):
+            tc = tuple(top_lo0[d] + sub[d] for d in range(self.domain.ndim))
+            resolved = self._resolve_atom(tc)
+            if resolved is None:
+                continue
+            b, global_cell, _ = resolved
+            if b.level <= coarsest.level:
+                # 仍归 C0 自身（未被细化覆盖），由下方粗项统一计入
+                continue
+            li = tuple(int(g - lo) for g, lo in zip(global_cell, b.lower))
+            atom_terms.append((float(b.data[li]), atom_frac,
+                               (b.level, b.block_id)))
+
+        # C0 自身未被任何更细块覆盖的体积分数 = 1 − (更细块占据的原子分数)
+        finer_frac = sum(frac for _, frac, _ in atom_terms)
+        acc = float(coarsest.data[li0]) * (1.0 - finer_frac)
+        contrib: list[tuple[int, int]] = ([] if finer_frac >= 1.0
+                                          else [(coarsest.level,
+                                                 coarsest.block_id)])
+        for v, frac, tag in atom_terms:
             acc += v * frac
             contrib.append(tag)
-        anchor = max(cands, key=lambda b: b.level)
+        anchor = max(cands, key=lambda b: (b.level, -b.block_id))
         li = self._cell_local_index(anchor, point)
-        return acc, anchor, li, contrib, covered_frac > 0.0
+        return acc, anchor, li, contrib, finer_frac > 0.0
 
     def _prov(self, point: np.ndarray, block: Optional[Block],
               local_index: tuple[int, ...], interpolated: bool,
@@ -489,31 +560,86 @@ class Hierarchy:
         return provs[0]
 
     # ------------------------------------------------------------------ 积分
-    def leaf_cells(self) -> list[tuple[Block, tuple[int, ...]]]:
-        """叶子单元：未被任何更细块覆盖的单元。细层覆盖区的粗单元被剔除。
+    def _resolve_atom(self, top_cell: tuple[int, ...]
+                      ) -> Optional[tuple[Block, tuple[int, ...], tuple[int, ...]]]:
+        """为 top 级原子单元选出唯一采样块（最细优先、同级按最小 block_id）。
 
-        细块级别 L' > L，细化比 r^(L'-L)=s：细块在粗网格上覆盖
-        [fine.lower/s, (fine.lower+fine.ncells)/s)。
+        返回 (block, 该块自身网格上的全局单元索引, top 原子单元索引)。
+        无块覆盖时返回 None（空洞原子单元）。仲裁只依赖 block_id，不依赖
+        输入数组顺序，因此同级重叠时结果仍可复现。
+        """
+        top = max(self.levels)
+        r = self.domain.refinement
+        best: Optional[Block] = None
+        best_ties: list[Block] = []
+        for b in self.blocks.values():
+            s = r ** (top - b.level)
+            if all(b.lower[d] <= top_cell[d] // s
+                   < b.lower[d] + b.ncells[d]
+                   for d in range(self.domain.ndim)):
+                if best is None or b.level > best.level:
+                    best = b
+                    best_ties = [b]
+                elif b.level == best.level:
+                    best_ties.append(b)
+        if best is None:
+            return None
+        chosen = min(best_ties, key=lambda blk: blk.block_id)
+        s = r ** (top - chosen.level)
+        global_cell = tuple(int(t // s) for t in top_cell)
+        return chosen, global_cell, top_cell
+
+    def leaf_partition(self) -> list[LeafCell]:
+        """体积权重的叶子划分：把 top 级网格切成互不重叠的原子单元。
+
+        每个原子单元只由一个块贡献（最细优先、同级最小 block_id 仲裁），
+        因此叶划分的积分不会重复计数。粗块中被细化的部分不产生独立项，
+        空洞原子单元不产生项（覆盖缺口由 coverage 单独报告）。
+        """
+        top = max(self.levels)
+        n_top = self.domain.level_ncells(top)
+        h_top = self.domain.level_spacing(top)
+        atom_vol = float(np.prod(h_top))
+        out: list[LeafCell] = []
+        for tc in np.ndindex(*(int(v) for v in n_top)):
+            tc_t = tuple(int(v) for v in tc)
+            resolved = self._resolve_atom(tc_t)
+            if resolved is None:
+                continue
+            b, global_cell, top_cell = resolved
+            li = tuple(int(g - lo) for g, lo in zip(global_cell, b.lower))
+            if self.semantics == Semantics.CELL_AVERAGE:
+                value = float(b.data[li])
+            else:
+                corners = np.indices((2,) * self.domain.ndim).reshape(
+                    self.domain.ndim, -1).T
+                value = sum(float(b.data[tuple(np.asarray(li) + c)])
+                            for c in corners) / (2 ** self.domain.ndim)
+            out.append(LeafCell(
+                level=b.level, block_id=b.block_id,
+                block_lower=b.lower, global_cell=global_cell,
+                top_cell=top_cell, volume=atom_vol, value=value,
+                integral=value * atom_vol))
+        return out
+
+    def leaf_cells(self) -> list[tuple[Block, tuple[int, ...]]]:
+        """叶子单元：域体积上的确定性划分投影回 (block, 本地索引)。
+
+        以 leaf_partition 的原子仲裁为准（最细优先、同级最小 block_id），
+        因此同级重叠区只保留仲裁块，不会被两个同级块各算一次。被更细块
+        完全覆盖的粗单元不出现在结果中。
         """
         leaves: list[tuple[Block, tuple[int, ...]]] = []
-        for b in self.blocks.values():
-            n = np.asarray(b.ncells)
-            for li in np.ndindex(*n):
-                g = np.asarray(b.lower) + np.asarray(li)
-                covered = False
-                for finer in self.blocks.values():
-                    if finer.level <= b.level:
-                        continue
-                    s = self.domain.refinement ** (finer.level - b.level)
-                    f_lo = np.floor_divide(np.asarray(finer.lower), s)
-                    f_hi = np.floor_divide(
-                        np.asarray(finer.lower) + np.asarray(finer.ncells)
-                        + s - 1, s)
-                    if np.all(g >= f_lo) and np.all(g < f_hi):
-                        covered = True
-                        break
-                if not covered:
-                    leaves.append((b, li))
+        used: set[tuple[int, tuple[int, ...]]] = set()
+        for lc in self.leaf_partition():
+            key = (lc.block_id, lc.global_cell)
+            if key in used:
+                continue
+            used.add(key)
+            b = self.blocks[lc.block_id]
+            li = tuple(int(g - lo)
+                       for g, lo in zip(lc.global_cell, b.lower))
+            leaves.append((b, li))
         return leaves
 
     def _cell_integral(self, b: Block, li: tuple[int, ...]) -> float:
@@ -538,7 +664,9 @@ class Hierarchy:
 
         leaf      : 叶子单元积分（细层覆盖后粗层不重复累加的基准）
         naive_sum : 所有块内部单元直接相加（重复采样区被重复计数，用于展示错误）
-        blend     : conservative 策略下的面积守恒积分（与 leaf 恒等）
+        blend     : conservative 策略的实际重构积分；只在粗单元被细块完全覆盖处
+                    采用细层体积加权均值，部分覆盖处用面积分数混合，逐单元累加。
+                    它不是 leaf 的别名，可与 leaf 逐单元核对而非伪报。
         """
         leaf_sum = 0.0
         naive_sum = 0.0
@@ -547,8 +675,41 @@ class Hierarchy:
                 naive_sum += self._cell_integral(b, li)
         for b, li in self.leaf_cells():
             leaf_sum += self._cell_integral(b, li)
-        blend_sum = leaf_sum  # 保守混合的定义即叶子重构，积分恒等
+        blend_sum = self._blend_integral()
         return {"leaf": leaf_sum, "naive_sum": naive_sum, "blend": blend_sum}
+
+    def _blend_integral(self) -> float:
+        """按 conservative 混合定义逐单元累加的真实重构积分。
+
+        每个粗单元只在其“最粗覆盖单元”处计入一次：完全被细块覆盖的粗单元
+        由细层体积加权均值替换，部分覆盖的粗单元按面积分数混合。更细单元
+        若已有更粗块覆盖则跳过，避免同一空间重复计入。
+        """
+        total = 0.0
+        for b in self.blocks.values():
+            h_vol = float(np.prod(self.domain.level_spacing(b.level)))
+            n = np.asarray(b.ncells)
+            for li in np.ndindex(*n):
+                point = self.domain.cell_lower(
+                    b.level, np.asarray(b.lower) + np.asarray(li)) \
+                    + 0.5 * self.domain.level_spacing(b.level)
+                if self._covered_by_coarser(point, b):
+                    continue
+                cands = self.candidates(point)
+                if not cands:
+                    continue
+                value, _, _, _, _ = self._blend_at_point(point, cands)
+                total += value * h_vol
+        return total
+
+    def _covered_by_coarser(self, point: np.ndarray, b: Block) -> bool:
+        """point 是否被比 b 更粗的块（内部单元）覆盖。"""
+        for other in self.blocks.values():
+            if other.level >= b.level:
+                continue
+            if other.contains_point(self.domain, point):
+                return True
+        return False
 
     # ------------------------------------------------------------- 接缝度量
     def seam_error(self, field=None) -> dict[str, float]:

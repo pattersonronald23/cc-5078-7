@@ -1,0 +1,71 @@
+{
+  "name": "overlap_blocks_b_first",
+  "domain": {
+    "ndim": 2,
+    "origin": [
+      0.0,
+      0.0
+    ],
+    "extent": [
+      1.0,
+      1.0
+    ],
+    "base_ncells": [
+      8,
+      8
+    ],
+    "refinement": 2
+  },
+  "field": {
+    "type": "quadratic",
+    "kwargs": {}
+  },
+  "semantics": "cell_average",
+  "policy": "fine_cover",
+  "ghost": 0,
+  "resolution": 256,
+  "blocks": [
+    {
+      "level": 1,
+      "lower": [
+        4,
+        4
+      ],
+      "ncells": [
+        8,
+        8
+      ],
+      "label": "overlap-B"
+    },
+    {
+      "level": 0,
+      "lower": [
+        0,
+        0
+      ],
+      "ncells": [
+        8,
+        8
+      ],
+      "label": "root"
+    },
+    {
+      "level": 1,
+      "lower": [
+        2,
+        2
+      ],
+      "ncells": [
+        8,
+        8
+      ],
+      "label": "overlap-A"
+    }
+  ],
+  "expect": {
+    "codes": [
+      "SAME_LEVEL_OVERLAP"
+    ],
+    "convention_ok": null
+  }
+}

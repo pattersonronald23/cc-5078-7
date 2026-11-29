@@ -56,6 +56,14 @@ FIELDS = {"trig": TrigField, "gaussian": GaussianField,
           "quadratic": QuadraticField}
 
 
+def _sample_names() -> list[str]:
+    try:
+        from .config import sample_paths
+        return list(sample_paths())
+    except Exception:
+        return []
+
+
 def make_field(name: str, ndim: int):
     if name == "trig":
         return TrigField(ndim)
@@ -83,12 +91,25 @@ class ViewerController:
         self.hier = None
         self.findings = []
         self.last_error: str | None = None
+        self.sample_name: str | None = None
         self.rebuild()
 
     def rebuild(self) -> None:
-        """由当前控件状态重建层级；任何内核失败都记录到 last_error。"""
+        """由当前控件状态重建层级；任何内核失败都记录到 last_error。
+
+        若设置了 sample_name，则通过 config.load_sample + build_from_config
+        构造，保证视窗样例与命令/维护器使用同一加载接口。
+        """
         self.last_error = None
         try:
+            if self.sample_name:
+                from .config import build_from_config, load_sample
+                cfg = load_sample(self.sample_name)
+                self.hier, self.findings = build_from_config(cfg)
+                self.field = cfg.make_field()
+                self.semantics = cfg.semantics
+                self.policy = cfg.policy
+                return
             field = make_field(self.field_name, self.ndim)
             self.hier, self.findings = build_layout(
                 self.layout_name, field, self.domain, self.semantics,
@@ -99,6 +120,15 @@ class ViewerController:
             self.hier = None
             self.findings = []
 
+    def load_sample(self, name: str) -> None:
+        """切换到某份样例配置（与 CLI --sample 同一来源）。"""
+        self.sample_name = name
+        self.rebuild()
+
+    def use_builtin(self) -> None:
+        self.sample_name = None
+        self.rebuild()
+
     def render(self):
         if self.hier is None:
             return None
@@ -108,13 +138,23 @@ class ViewerController:
     def metrics(self) -> dict:
         if self.hier is None:
             return {"error": self.last_error or "层级未构造"}
+        from .diagnostics import overlap_convention, seam_quantities
         integ = self.hier.integrate()
         seam = self.hier.seam_error(field=self.field)
+        seam_diag = seam_quantities(self.domain,
+                                    list(self.hier.blocks.values()),
+                                    self.semantics)
+        atom_integral = float(sum(
+            lc.integral for lc in self.hier.leaf_partition()))
         point_err = self.hier.reconstruction_error_on_points(self.field)
         mem = self.hier.memory_bytes()
         dof = self.hier.effective_sample_count()
         cov = coverage_summary(self.domain,
                                list(self.hier.blocks.values()))
+        conv = overlap_convention(self.domain,
+                                  list(self.hier.blocks.values()))
+        eff = self.hier.effective_coverage()
+        cls = self.hier.output_classification()
         prov = self.hier.provenance_at(self.sample_point)
         # 解析积分参照（全域）
         lo = np.asarray(self.domain.origin)
@@ -122,6 +162,8 @@ class ViewerController:
         analytic = float(np.sum(self.field.integral_box(lo[None, :], hi[None, :])))
         return {
             "integral_leaf": integ["leaf"],
+            "integral_atom": atom_integral,
+            "integral_blend": integ["blend"],
             "integral_naive_double_count": integ["naive_sum"],
             "integral_analytic_reference": analytic,
             "integral_leaf_vs_analytic_abs_err":
@@ -131,6 +173,7 @@ class ViewerController:
             "seam_rms": seam.get("seam_rms", 0.0),
             "seam_max_abs": seam.get("seam_max_abs", 0.0),
             "seam_pairs": seam.get("seam_pairs", 0),
+            "seam_diag": seam_diag,
             "sample_rms_error": seam.get("sample_rms_error"),
             "sample_max_abs_error": seam.get("sample_max_abs_error"),
             "point_rms_error": point_err["point_rms_error"],
@@ -138,6 +181,9 @@ class ViewerController:
             "memory": mem,
             "dof": dof,
             "coverage": cov,
+            "effective_coverage": eff,
+            "classification": cls,
+            "overlap_convention": conv,
             "stats": dict(self.hier.stats),
             "provenance": prov,
         }
@@ -165,6 +211,8 @@ if _QT_AVAILABLE:
             # 左侧控件面板
             side = QtWidgets.QVBoxLayout()
             form = QtWidgets.QFormLayout()
+            self.sample_box = QtWidgets.QComboBox()
+            self.sample_box.addItems(["(内置布局)"] + sorted(_sample_names()))
             self.layout_box = QtWidgets.QComboBox()
             self.layout_box.addItems(LAYOUTS)
             self.layout_box.setCurrentText(self.ctrl.layout_name)
@@ -185,6 +233,7 @@ if _QT_AVAILABLE:
             self.level_chk.setChecked(False)
             self.err_chk = QtWidgets.QCheckBox("误差图（层级值 − 解析真值）")
             self.err_chk.setChecked(False)
+            form.addRow("样例配置", self.sample_box)
             form.addRow("细化布局", self.layout_box)
             form.addRow("解析场", self.field_box)
             form.addRow("数据语义", self.sem_box)
@@ -233,6 +282,7 @@ if _QT_AVAILABLE:
                 "button_press_event", self._on_canvas_click)
 
         def _wire(self):
+            self.sample_box.currentTextChanged.connect(self._on_sample)
             self.layout_box.currentTextChanged.connect(self._on_layout)
             self.field_box.currentTextChanged.connect(self._on_field)
             self.sem_box.currentTextChanged.connect(self._on_semantics)
@@ -248,7 +298,30 @@ if _QT_AVAILABLE:
             self.btn_left.clicked.connect(lambda: self._move_point(0, -1))
 
         # ------------------------------------------------------ 控件回调
+        def _on_sample(self, name):
+            if name.startswith("("):
+                self.ctrl.use_builtin()
+            else:
+                self.ctrl.load_sample(name)
+                # 同步控件到样例配置，避免界面显示与实际层级不一致
+                if self.ctrl.hier is not None:
+                    box = self.layout_box
+                    box.blockSignals(True)
+                    if self.ctrl.layout_name in LAYOUTS:
+                        box.setCurrentText(self.ctrl.layout_name)
+                    box.blockSignals(False)
+                    sem = self.sem_box
+                    sem.blockSignals(True)
+                    sem.setCurrentText(self.ctrl.semantics.value)
+                    sem.blockSignals(False)
+                    pol = self.policy_box
+                    pol.blockSignals(True)
+                    pol.setCurrentText(self.ctrl.policy)
+                    pol.blockSignals(False)
+            self.refresh_all()
+
         def _on_layout(self, name):
+            self.ctrl.sample_name = None
             self.ctrl.layout_name = name
             self.ctrl.rebuild()
             self.refresh_all()
@@ -348,6 +421,10 @@ if _QT_AVAILABLE:
             self.diag_view.setPlainText("\n".join(lines))
 
         def refresh_image(self):
+            # 清掉上一次的颜色条坐标轴，避免多次刷新叠加出错位色条
+            for extra in list(self.figure.axes):
+                if extra is not self.ax:
+                    self.figure.delaxes(extra)
             self.ax.clear()
             res = self.ctrl.render()
             if res is None:
@@ -408,8 +485,9 @@ if _QT_AVAILABLE:
             self.ax.set_xlabel("x")
             self.ax.set_ylabel("y")
             self.ax.set_aspect("equal")
+            name = self.ctrl.sample_name or self.ctrl.layout_name
             self.ax.set_title(
-                f"{self.ctrl.layout_name} | {self.ctrl.semantics.value} | "
+                f"{name} | {self.ctrl.semantics.value} | "
                 f"{self.ctrl.policy} | 峰值缓冲 {res.peak_buffer_bytes} B")
             self.figure.tight_layout()
             self.canvas.draw_idle()
@@ -423,24 +501,45 @@ if _QT_AVAILABLE:
             mem = m["memory"]
             dof = m["dof"]
             cov = m["coverage"]
+            eff = m["effective_coverage"]
+            cls = m["classification"]
+            conv = m["overlap_convention"]
+            sd = m["seam_diag"]
             lines = [
                 "== 采样点来源 ==",
                 p.describe(),
                 "",
                 "== 跨层积分量（粗/细重复采样核对） ==",
                 f"叶子积分(细覆盖基准) : {m['integral_leaf']:.8f}",
+                f"体积权重原子积分     : {m['integral_atom']:.8f}",
+                f"保守重构积分         : {m['integral_blend']:.8f}",
                 f"朴素全块求和(重复计) : {m['integral_naive_double_count']:.8f}",
                 f"解析积分参照         : {m['integral_analytic_reference']:.8f}",
                 f"叶子-解析 绝对误差   : {m['integral_leaf_vs_analytic_abs_err']:.3e}",
                 f"重复计数超额(应>0示警): {m['integral_double_count_excess']:.3e}",
                 "",
                 "== 接缝与取样误差 ==",
-                f"接缝 RMS / 最大      : {m['seam_rms']:.3e} / {m['seam_max_abs']:.3e}"
+                f"接缝求值路径 RMS/最大: {m['seam_rms']:.3e} / {m['seam_max_abs']:.3e}"
                 f"（{m['seam_pairs']} 对）",
+                f"接缝诊断路径 RMS/最大: {sd['seam_rms']:.3e} / "
+                f"{sd['seam_max_abs']:.3e}（{sd['seam_pairs']} 对，"
+                f"容差内={sd['seam_within_tolerance']}）",
                 f"取样 RMS / 最大误差  : "
                 f"{_fmt(m['sample_rms_error'])} / {_fmt(m['sample_max_abs_error'])}",
                 f"随机点重构 RMS/最大  : "
                 f"{m['point_rms_error']:.3e} / {m['point_max_abs_error']:.3e}",
+                "",
+                "== 有效覆盖与输出分类 ==",
+                f"有效覆盖率(体积)     : {eff['volume_fraction']:.4f}",
+                f"有效覆盖率(探测点)   : {eff['point_fraction']:.4f}",
+                f"空洞体积分数         : {eff['hole_volume_fraction']:.4f}",
+                f"真采样 / 父块占位    : {cls['true_samples']} / "
+                f"{cls['parent_placeholders']}（幽灵 {cls['ghost_cells']} 排除）",
+                f"细粗重叠约定         : 细块={conv['fine_blocks']} "
+                f"嵌套={conv['nested_fine_blocks']} "
+                f"悬空={conv['unsupported_fine_blocks']} "
+                f"体积分数={conv['overlap_volume_fraction']:.4f} "
+                f"符合={conv['convention_ok']}",
                 "",
                 "== 内存与有效样本（运行期可测，稠密化为参照） ==",
                 f"内部驻留内存         : {mem['interior_bytes']} B",
